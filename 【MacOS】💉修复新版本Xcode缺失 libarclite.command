@@ -1,4 +1,5 @@
 #!/bin/zsh
+# shell: zsh
 # >>> Jobs terminal style protection v1 >>>
 # 临时保护当前终端配色，业务进程自行管理原有退出清理。
 jobs_terminal_style_run() {
@@ -218,7 +219,7 @@ JOBS_STYLE_APPLIED
     if ! (umask 077; {
         printf '#!/bin/sh\n'
         printf '[ -t 0 ] && [ "$(tty)" = '\''%s'\'' ] || { printf '\''请在原终端运行恢复入口。\\n'\'' >&2; exit 1; }\n' "$jobs_style_tty"
-        printf 'printf '\''本操作会覆盖此终端当前配色。确认恢复脚本启动前的配色，请输入 YES：'\'' >&2\n'
+        printf 'printf '\''本操作会覆盖此终端当前配色。确认恢复脚本启动前的配色，请输入全大写 YES（区分大小写）：'\'' >&2\n'
         printf 'IFS= read -r jobs_restore_choice\n[ "$jobs_restore_choice" = YES ] || exit 1\n'
         printf 'printf '\''%%s\\033[0m'\'' '\''%s'\'' > /dev/tty\n' "$jobs_style_saved"
     } > "$jobs_style_recovery"); then
@@ -348,12 +349,11 @@ jobs_intro_style() {
     }
   '
 }
-set -euo pipefail
-
 # ================================== 全局配置 ==================================
 REPO_URL_DEFAULT="https://github.com/JobsKits/Xcode_Sys_lib.git"
 REPO_NAME_DEFAULT="Xcode_Sys_lib"
-WORKDIR_DEFAULT="/tmp/xcode_sys_lib_fix"
+WORKDIR_TEMPLATE="${TMPDIR:-/tmp}/xcode_sys_lib_fix.XXXXXXXX"
+WORKDIR=""
 TARGET_RELATIVE_PATH="Toolchains/XcodeDefault.xctoolchain/usr/lib/arc"
 
 # ================================== 输出工具 ==================================
@@ -372,6 +372,12 @@ ensure_base_path() {
   esac
 }
 
+initialize_runtime() {
+  set -euo pipefail
+  setopt NO_NOMATCH
+  ensure_base_path
+}
+
 # ================================== 帮助信息 ==================================
 print_readme() {
   local repo_url="$1"
@@ -385,7 +391,7 @@ print_readme() {
     abs_target_dir="（无法解析：xcode-select -p 失败）"
   fi
 
-  cat <<EOF | jobs_intro_style auto
+  /bin/cat <<EOF | jobs_intro_style auto
 ============================================================
 这个脚本用于修复新版本 Xcode 缺失 libarclite 导致的链接失败问题。
 
@@ -407,20 +413,30 @@ print_readme() {
 ⚠️ 注意：
 - 该操作会修改 Xcode.app 内容
 - 需要 sudo 权限
+- 空回车、其它输入或输入结束均取消
 ============================================================
 EOF
 }
 
 # ================================== 用户确认 ==================================
 wait_user_confirm() {
-  log_warn "即将下载仓库，并可能修改 Xcode 安装目录（需要 sudo）"
-  log_warn "不想继续请直接关闭终端"
-  while true; do
-    print -n -- "请按回车继续（仅回车有效）："
-    IFS= read -r input
-    [[ -z "${input}" ]] && break
-  done
+  local input prompt='请输入全大写 YES（区分大小写）继续；回车或其他输入取消：'
+  [[ -t 0 ]] || return 130
+  if [[ -t 2 && -n "${TERM:-}" && "$TERM" != dumb && -z "${NO_COLOR+x}" &&
+        "${PLAIN_OUTPUT:-0}" != 1 && "${IS_SOURCETREE_RUNTIME:-0}" != 1 ]] &&
+      ! /usr/bin/env | LC_ALL=C /usr/bin/grep -iE '^(SOURCETREE|SOURCE_TREE)' >/dev/null; then
+    printf '\033[1;31m%s\033[0m' "$prompt" >&2
+  else
+    printf '%s' "$prompt" >&2
+  fi
+  IFS= read -r input || return 130
+  [ "$input" = YES ] || return 130
   log_ok "用户已确认，继续执行"
+}
+
+show_script_intro_and_wait() {
+  print_readme "$REPO_URL_DEFAULT" "$WORKDIR_TEMPLATE"
+  wait_user_confirm || exit $?
 }
 
 # ================================== Finder 操作 ==================================
@@ -439,10 +455,10 @@ open_in_finder() {
 
 # ================================== 依赖检查 ==================================
 check_dependencies() {
-  command -v git >/dev/null 2>&1 || {
-    log_err "未检测到 git，请先安装 git"
+  if ! command -v git >/dev/null 2>&1 || ! git --version >/dev/null; then
+    log_err "Git 不可用，请先检查本机 Git"
     exit 1
-  }
+  fi
   log_ok "git 已就绪"
 }
 
@@ -455,14 +471,13 @@ get_target_arc_dir() {
 
 # ================================== 工作目录管理 ==================================
 prepare_workdir() {
-  rm -rf "${WORKDIR_DEFAULT}"
-  mkdir -p "${WORKDIR_DEFAULT}"
-  log_ok "工作目录已准备：${WORKDIR_DEFAULT}"
+  WORKDIR="$(/usr/bin/mktemp -d "$WORKDIR_TEMPLATE")"
+  log_ok "工作目录已准备：$WORKDIR"
 }
 
 # ================================== 下载仓库 ==================================
 download_repo() {
-  local repo_dir="${WORKDIR_DEFAULT}/${REPO_NAME_DEFAULT}"
+  local repo_dir="${WORKDIR}/${REPO_NAME_DEFAULT}"
   log_info "git clone ${REPO_URL_DEFAULT}"
   git clone --depth 1 "${REPO_URL_DEFAULT}" "${repo_dir}" >/dev/null
   print -r -- "${repo_dir}"
@@ -492,17 +507,7 @@ copy_files_to_target() {
   done
 }
 
-# ================================== 主流程入口 ==================================
-# main：统一调度所有逻辑
-main() {
-  ensure_base_path
-
-  print_readme "${REPO_URL_DEFAULT}" "${WORKDIR_DEFAULT}"
-  wait_user_confirm
-  check_dependencies
-
-  prepare_workdir
-
+run_repair() {
   local repo_dir
   repo_dir="$(download_repo)"
   log_ok "仓库已下载：${repo_dir}"
@@ -514,8 +519,14 @@ main() {
   target_dir="$(get_target_arc_dir)"
   log_ok "Xcode arc 目录：${target_dir}"
 
+  local library_paths
+  library_paths="$(collect_libarclite_files "${repo_dir}")" || return $?
+  if [[ -z "$library_paths" ]]; then
+    log_err "未找到 libarclite 文件：${repo_dir}"
+    return 1
+  fi
   local -a files
-  files=("${(@f)$(collect_libarclite_files "${repo_dir}")}")
+  files=("${(@f)library_paths}")
   log_ok "找到 libarclite 文件数量：${#files[@]}"
 
   copy_files_to_target "${target_dir}" "${files[@]}"
@@ -525,6 +536,14 @@ main() {
   open_in_finder "${target_dir}"
 
   log_ok "修复完成，请回到 Xcode Clean Build 再编译"
+}
+
+main() {
+  show_script_intro_and_wait # 显示实际作用范围并取得精确授权。
+  initialize_runtime # 设置当前脚本的错误处理并补齐命令搜索路径。
+  check_dependencies # 确认 Git 可用后才准备工作目录。
+  prepare_workdir # 为本轮下载建立独立临时目录。
+  run_repair # 下载并检查素材，安装到当前 Xcode 工具链。
 }
 
 main "$@"
