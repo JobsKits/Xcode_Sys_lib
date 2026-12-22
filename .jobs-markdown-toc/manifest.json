@@ -3,5 +3,8 @@
   "files": [
     ".jobs-markdown-toc/README.md",
     "README.md"
+  ],
+  "countOnly": [
+    "libstdc++/libstdc++.md"
   ]
 }
